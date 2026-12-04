@@ -325,3 +325,10 @@ button.link.danger {
   list-style: none;
   padding: 0;
 }
+
+.result-score {
+  margin-left: 8px;
+  font-size: 0.8rem;
+  font-weight: 400;
+  color: var(--muted);
+}

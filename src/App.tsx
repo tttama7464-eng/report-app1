@@ -12,9 +12,39 @@ type Result = {
   name: string;
   // 出席番号（例：236A343）。読み取れなかったときは null
   studentNo: string | null;
+  // AI が付けた評価（S は下の finalGrades で点数の順位から決め直す）
   grade: Grade;
+  // AI が付けた点数（0〜100）。以前の形式で読み込んだものは null
+  score: number | null;
   summary: string;
 };
+
+// 読み込んだレポートのうち、点数の上位この割合を S にする
+const S_RATIO = 0.2;
+
+// 1つずつ読むと遅いので、この件数ずつ同時に AI に送る
+const CONCURRENCY = 3;
+// 1件あたりの待ち時間の上限（サーバー側は 90 秒 × 再試行1回）
+const REQUEST_TIMEOUT_MS = 200 * 1000;
+
+// AI は1件ずつ読むため、どれも A になりがち。点数を比べて上位を S にする。
+// C（最低限を満たさない）と B は AI の判断をそのまま使う
+function finalGrades(results: Result[]): Map<string, Grade> {
+  const grades = new Map<string, Grade>();
+  const ranked = results
+    .filter((r) => r.score != null && r.grade !== "C")
+    .sort((a, b) => b.score! - a.score!);
+  const sCount = Math.round(ranked.length * S_RATIO);
+  // 同点はまとめて同じ評価にする
+  const cutoff = sCount > 0 ? ranked[sCount - 1].score! : Infinity;
+  for (const r of results) {
+    if (r.score == null) grades.set(r.id, r.grade);
+    else if (r.grade === "C") grades.set(r.id, "C");
+    else if (r.score >= cutoff) grades.set(r.id, "S");
+    else grades.set(r.id, r.grade === "B" ? "B" : "A");
+  }
+  return grades;
+}
 
 // 開発中は別ポートのサーバー、本番は画面と同じサーバー（server.js が画面も返す）
 const API_BASE_URL = import.meta.env.DEV
@@ -121,13 +151,18 @@ function loadState(): AppState {
         number: n,
       })),
       ...((saved.pendingDrafts ?? []) as OldDraft[]),
-    ]) as (OldDraft & { studentNo?: string | null; number?: number | string | null })[];
+    ]) as (OldDraft & {
+      studentNo?: string | null;
+      number?: number | string | null;
+      score?: number | null;
+    })[];
     const results: Result[] = oldResults.map((r) => ({
       id: r.id,
       filename: r.filename,
       name: r.name,
       studentNo: r.studentNo ?? (r.number != null ? String(r.number) : null),
       grade: r.grade,
+      score: r.score ?? null,
       summary: r.summary,
     }));
     return {
@@ -272,12 +307,20 @@ function MainApp(props: { password: string; onUnauthorized: () => void }) {
   };
 
   const exportCsv = () => {
-    const rows: string[][] = [["出席番号", "名前", "AIの評価", "要約", "ファイル名"]];
+    const grades = finalGrades(state.results);
+    const rows: string[][] = [["出席番号", "名前", "AIの評価", "点数", "要約", "ファイル名"]];
     const sorted = [...state.results].sort((a, b) =>
       compareNo(a.studentNo ?? "￿", b.studentNo ?? "￿")
     );
     for (const r of sorted) {
-      rows.push([r.studentNo ?? "", r.name, r.grade, r.summary, r.filename]);
+      rows.push([
+        r.studentNo ?? "",
+        r.name,
+        grades.get(r.id) ?? r.grade,
+        r.score != null ? String(r.score) : "",
+        r.summary,
+        r.filename,
+      ]);
     }
     downloadCsv(`${state.assignmentName || "レポート"}_AI評価.csv`, rows);
   };
@@ -352,6 +395,7 @@ function MainApp(props: { password: string; onUnauthorized: () => void }) {
           onRemove={(id) =>
             setState((s) => ({ ...s, results: s.results.filter((r) => r.id !== id) }))
           }
+          onClear={() => update({ results: [] })}
         />
       )}
     </div>
@@ -478,62 +522,105 @@ function GradingTab(props: {
   onAdd: (result: Result) => void;
   onStudentNo: (id: string, studentNo: string | null) => void;
   onRemove: (id: string) => void;
+  onClear: () => void;
 }) {
   const [files, setFiles] = useState<File[]>([]);
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
 
   const run = async () => {
-    const targets = files;
-    setErrors([]);
+    // 読み込み済みのファイルは送らない（途中で止まったときに続きから読める・料金が二重にかからない）
+    const done = new Set(props.results.map((r) => r.filename));
+    const targets = files.filter((f) => !done.has(f.name));
+    const skipped = files.length - targets.length;
+    setErrors(skipped ? [`読み込み済みの${skipped}件は飛ばしました`] : []);
+    if (targets.length === 0) {
+      setFiles([]);
+      return;
+    }
     setProgress({ done: 0, total: targets.length });
-    // 1件ずつ送る（サーバーのタイムアウト対策）
-    for (let i = 0; i < targets.length; i++) {
-      const file = targets[i];
+
+    // 読み込み中に画面が消えると止まるので、対応している端末では画面を点けたままにする
+    let wakeLock: WakeLockSentinel | null = null;
+    try {
+      wakeLock = (await navigator.wakeLock?.request("screen")) ?? null;
+    } catch {
+      // 対応していない端末では何もしない
+    }
+
+    let next = 0;
+    let finished = 0;
+    let stopped = false;
+    const gradeOne = async (file: File, index: number) => {
       const fd = new FormData();
       fd.append("file", file);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
       try {
         const resp = await fetch(`${API_BASE_URL}/grade`, {
           method: "POST",
           headers: authHeaders(props.password),
           body: fd,
+          signal: controller.signal,
         });
         if (resp.status === 401) {
           // 合言葉が変わった場合など。入力し直してもらう
-          alert("合言葉が違います。もう一度入力してください。");
-          props.onUnauthorized();
+          if (!stopped) {
+            stopped = true;
+            alert("合言葉が違います。もう一度入力してください。");
+            props.onUnauthorized();
+          }
           return;
         }
         const data = await resp.json();
         if (!data.ok) throw new Error(data.error || String(resp.status));
         const d = data.draft;
         props.onAdd({
-          id: `${Date.now()}-${i}-${file.name}`,
-          filename: d.filename ?? file.name,
+          id: `${Date.now()}-${index}-${file.name}`,
+          filename: file.name,
           name: d.name ?? "",
           // ファイル名から探し、なければレポート冒頭の学籍番号（AI が読み取ったもの）から
           studentNo: findStudentNo(file.name) ?? findStudentNo(d.student_id ?? ""),
           grade: GRADES.includes(d.grade) ? d.grade : "B",
+          score: typeof d.score === "number" ? d.score : null,
           summary: d.summary ?? "",
         });
       } catch (e) {
-        setErrors((prev) => [...prev, `${file.name}：${e instanceof Error ? e.message : e}`]);
+        const message = controller.signal.aborted
+          ? "時間がかかりすぎたので中止しました。もう一度「AIに読ませる」を押すと続きから読みます"
+          : e instanceof Error
+            ? e.message
+            : String(e);
+        setErrors((prev) => [...prev, `${file.name}：${message}`]);
+      } finally {
+        clearTimeout(timer);
+        finished++;
+        setProgress({ done: finished, total: targets.length });
       }
-      setProgress({ done: i + 1, total: targets.length });
-    }
+    };
+    const worker = async () => {
+      while (!stopped && next < targets.length) {
+        const index = next++;
+        await gradeOne(targets[index], index);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length) }, worker));
+
+    wakeLock?.release().catch(() => {});
     setFiles([]);
     setProgress(null);
   };
 
   const busy = progress !== null;
   const unknown = props.results.filter((r) => !r.studentNo).length;
+  const grades = useMemo(() => finalGrades(props.results), [props.results]);
 
   return (
     <section>
       <div className="card">
         <h2>PDFをAIで読み込む</h2>
         <p className="hint">
-          提出されたPDFをまとめて選ぶと、AIが1件ずつ読んで評価（S/A/B/C）と要約を出します。出席番号はファイル名から自動で読み取ります。1件あたり数円程度の利用料がかかります。
+          提出されたPDFをまとめて選ぶと、AIが読んで評価（S/A/B/C）と要約を出します。出席番号はファイル名から自動で読み取ります。Sは、読み込んだレポートのうち点数が上位{Math.round(S_RATIO * 100)}%のものです。1件あたり1円未満の利用料がかかります。
         </p>
         <div className="input-row file-row">
           <input
@@ -550,6 +637,9 @@ function GradingTab(props: {
               : `AIに読ませる${files.length ? `（${files.length}件）` : ""}`}
           </button>
         </div>
+        {busy && (
+          <p className="warn-text">読み込み中は、画面を閉じたり別のアプリに切り替えたりしないでください。</p>
+        )}
         {errors.length > 0 && (
           <ul className="errors">
             {errors.map((e) => (
@@ -560,7 +650,22 @@ function GradingTab(props: {
       </div>
 
       <div className="card">
-        <h2>結果：{props.results.length}件</h2>
+        <div className="card-title-row">
+          <h2>結果：{props.results.length}件</h2>
+          {props.results.length > 0 && (
+            <button
+              className="secondary small"
+              disabled={busy}
+              onClick={() =>
+                confirm(
+                  "AIの結果をすべて消します（①の提出者一覧は残ります）。読み込み直すと、また利用料がかかります。よろしいですか？"
+                ) && props.onClear()
+              }
+            >
+              結果をすべて消す
+            </button>
+          )}
+        </div>
         {unknown > 0 && (
           <p className="warn-text">
             出席番号を読み取れなかったものが{unknown}件あります。ファイル名を見て入力してください。
@@ -573,8 +678,11 @@ function GradingTab(props: {
             {props.results.map((r) => (
               <li key={r.id} className={r.studentNo ? "" : "no-number"}>
                 <div className="result-head">
-                  <span className={`badge grade-${r.grade}`}>{r.grade}</span>
-                  <span className="result-name">{r.name || r.filename}</span>
+                  <span className={`badge grade-${grades.get(r.id)}`}>{grades.get(r.id)}</span>
+                  <span className="result-name">
+                    {r.name || r.filename}
+                    {r.score != null && <span className="result-score">{r.score}点</span>}
+                  </span>
                   <input
                     type="text"
                     className="result-number"
