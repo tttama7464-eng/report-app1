@@ -3,21 +3,20 @@
   "private": true,
   "version": "0.0.0",
   "scripts": {
-  "dev": "vite",
-  "server": "node server.js",
-  "dev:all": "npm-run-all --parallel server dev",
-  "build": "vite build",
-  "start": "node server.js",
-  "preview": "vite preview"
-},
- "dependencies": {
+    "dev": "vite",
+    "server": "node server.js",
+    "dev:all": "npm-run-all --parallel server dev",
+    "build": "vite build",
+    "start": "node server.js",
+    "preview": "vite preview"
+  },
+  "dependencies": {
     "cors": "^2.8.5",
     "dotenv": "^16.6.1",
     "express": "^4.21.2",
     "lucide-react": "^0.441.0",
     "multer": "^2.0.0",
     "openai": "^4.104.0",
-    "pdf-parse-fixed": "^1.1.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "recharts": "^2.12.4"

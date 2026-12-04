@@ -5,7 +5,6 @@ const path = require("path");
 const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
-const pdfParse = require("pdf-parse-fixed");
 const OpenAI = require("openai");
 require("dotenv").config();
 
@@ -17,7 +16,8 @@ app.use(express.json());
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 20 * 1024 * 1024 },
+  // OpenAI が1回に受け付ける PDF の上限（32MB）に合わせる
+  limits: { fileSize: 30 * 1024 * 1024 },
 });
 
 const client = new OpenAI({
@@ -81,6 +81,26 @@ const GRADING_SCHEMA = {
   additionalProperties: false,
 };
 
+// 同時に AI に送る件数の上限。写真の多い大きな PDF を何件も同時に扱うと、
+// 無料プランのメモリ（512MB）を超えてサーバーが落ちる
+const MAX_CONCURRENT = 2;
+let running = 0;
+const waiting = [];
+
+function acquireSlot() {
+  if (running < MAX_CONCURRENT) {
+    running++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => waiting.push(resolve));
+}
+
+function releaseSlot() {
+  const next = waiting.shift();
+  if (next) next();
+  else running--;
+}
+
 // 合言葉（Render の環境変数 APP_PASSWORD）。未設定なら誰でも使える
 const APP_PASSWORD = process.env.APP_PASSWORD || "";
 
@@ -125,40 +145,50 @@ app.post("/grade", requirePassword, upload.single("file"), async (req, res) => {
       return res.json({ ok: false, error: "PDF ではありません", filename });
     }
 
-    let pages = 0;
+    // 無料プランのメモリ（512MB）を超えないよう、AI に送る件数を絞る
+    await acquireSlot();
+    let response;
+    let uploaded = null;
     try {
-      pages = (await pdfParse(file.buffer)).numpages || 0;
-    } catch (e) {
-      console.error("pdf-parse error:", e.message);
+      // PDF を文字列（base64）にして送るとファイルの約8倍のメモリを使うので、
+      // いったん OpenAI にファイルとしてアップロードし、その ID で読ませる
+      uploaded = await client.files.create({
+        file: await OpenAI.toFile(file.buffer, filename, { type: "application/pdf" }),
+        purpose: "user_data",
+      });
+      response = await client.responses.create({
+        model: MODEL,
+        input: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "input_file",
+                file_id: uploaded.id,
+              },
+              {
+                type: "input_text",
+                text: GRADING_PROMPT,
+              },
+            ],
+          },
+        ],
+        text: {
+          format: {
+            type: "json_schema",
+            name: "report_grading",
+            schema: GRADING_SCHEMA,
+            strict: true,
+          },
+        },
+      });
+    } finally {
+      releaseSlot();
+      // 読み終わったファイルは OpenAI 側に残さない
+      if (uploaded) {
+        client.files.del(uploaded.id).catch((e) => console.error("file delete error:", e.message));
+      }
     }
-
-    const response = await client.responses.create({
-      model: MODEL,
-      input: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "input_file",
-              filename,
-              file_data: `data:application/pdf;base64,${file.buffer.toString("base64")}`,
-            },
-            {
-              type: "input_text",
-              text: `${GRADING_PROMPT}\n\n（参考）このPDFのページ数：${pages || "不明"}`,
-            },
-          ],
-        },
-      ],
-      text: {
-        format: {
-          type: "json_schema",
-          name: "report_grading",
-          schema: GRADING_SCHEMA,
-          strict: true,
-        },
-      },
-    });
 
     let draft;
     try {
@@ -173,7 +203,7 @@ app.post("/grade", requirePassword, upload.single("file"), async (req, res) => {
       });
     }
 
-    res.json({ ok: true, draft: { ...draft, filename, pages } });
+    res.json({ ok: true, draft: { ...draft, filename } });
   } catch (err) {
     console.error("grade error:", err);
     res.status(500).json({ ok: false, error: err.message });
@@ -189,6 +219,16 @@ const DIST_DIR = path.join(__dirname, "dist");
 app.use(express.static(DIST_DIR));
 app.get("*", (_req, res, next) => {
   res.sendFile(path.join(DIST_DIR, "index.html"), (err) => err && next());
+});
+
+// アップロードの失敗（大きすぎるファイルなど）も、画面が読める JSON で返す
+app.use((err, _req, res, _next) => {
+  console.error("request error:", err);
+  const error =
+    err.code === "LIMIT_FILE_SIZE"
+      ? "ファイルが大きすぎます（30MBまで）"
+      : err.message || "サーバーでエラーが起きました";
+  res.status(err.code === "LIMIT_FILE_SIZE" ? 413 : 500).json({ ok: false, error });
 });
 
 const PORT = process.env.PORT || process.env.RENDER_INTERNAL_PORT || 8787;
