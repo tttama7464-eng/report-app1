@@ -22,10 +22,59 @@ type Result = {
 // 読み込んだレポートのうち、点数の上位この割合を S にする
 const S_RATIO = 0.2;
 
-// 1つずつ読むと遅いので、この件数ずつ同時に AI に送る
-const CONCURRENCY = 3;
+// 1つずつ読むと遅いので、この件数ずつ同時に AI に送る（サーバー側も同時に2件まで）
+const CONCURRENCY = 2;
 // 1件あたりの待ち時間の上限（サーバー側は 90 秒 × 再試行1回）
 const REQUEST_TIMEOUT_MS = 200 * 1000;
+// サーバーが落ちて再起動している間などは、少し待ってからやり直す
+const MAX_RETRIES = 2;
+const RETRY_WAIT_MS = 30 * 1000;
+
+const CONTINUE_HINT = "もう一度「AIに読ませる」を押すと続きから読みます";
+
+type GradeAttempt =
+  | { kind: "ok"; draft: Record<string, unknown> }
+  | { kind: "unauthorized" }
+  // サーバーに届かない・返事が壊れている（再起動中など）。待ってやり直す
+  | { kind: "retry"; message: string }
+  // retryable：時間切れなど、もう一度押せば読める見込みがあるもの
+  | { kind: "fail"; message: string; retryable?: boolean };
+
+async function postReport(file: File, password: string): Promise<GradeAttempt> {
+  const fd = new FormData();
+  fd.append("file", file);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const resp = await fetch(`${API_BASE_URL}/grade`, {
+      method: "POST",
+      headers: authHeaders(password),
+      body: fd,
+      signal: controller.signal,
+    });
+    if (resp.status === 401) return { kind: "unauthorized" };
+    const text = await resp.text();
+    let data: { ok?: boolean; error?: string; draft?: Record<string, unknown> };
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return { kind: "retry", message: `サーバーから正しい返事がありませんでした（${resp.status}）` };
+    }
+    if (data.ok && data.draft) return { kind: "ok", draft: data.draft };
+    if (resp.status >= 502) {
+      return { kind: "retry", message: data.error || `サーバーのエラー（${resp.status}）` };
+    }
+    return { kind: "fail", message: data.error || `エラー（${resp.status}）` };
+  } catch (e) {
+    if (controller.signal.aborted) {
+      return { kind: "fail", message: "時間がかかりすぎたので中止しました", retryable: true };
+    }
+    // ネットワークの切断など
+    return { kind: "retry", message: `サーバーにつながりませんでした（${e instanceof Error ? e.message : e}）` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // AI は1件ずつ読むため、どれも A になりがち。点数を比べて上位を S にする。
 // C（最低限を満たさない）と B は AI の判断をそのまま使う
@@ -552,51 +601,39 @@ function GradingTab(props: {
     let finished = 0;
     let stopped = false;
     const gradeOne = async (file: File, index: number) => {
-      const fd = new FormData();
-      fd.append("file", file);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-      try {
-        const resp = await fetch(`${API_BASE_URL}/grade`, {
-          method: "POST",
-          headers: authHeaders(props.password),
-          body: fd,
-          signal: controller.signal,
-        });
-        if (resp.status === 401) {
-          // 合言葉が変わった場合など。入力し直してもらう
-          if (!stopped) {
-            stopped = true;
-            alert("合言葉が違います。もう一度入力してください。");
-            props.onUnauthorized();
-          }
-          return;
+      let attempt = await postReport(file, props.password);
+      for (let retry = 1; attempt.kind === "retry" && retry <= MAX_RETRIES && !stopped; retry++) {
+        await new Promise((resolve) => setTimeout(resolve, RETRY_WAIT_MS));
+        attempt = await postReport(file, props.password);
+      }
+      if (attempt.kind === "unauthorized") {
+        // 合言葉が変わった場合など。入力し直してもらう
+        if (!stopped) {
+          stopped = true;
+          alert("合言葉が違います。もう一度入力してください。");
+          props.onUnauthorized();
         }
-        const data = await resp.json();
-        if (!data.ok) throw new Error(data.error || String(resp.status));
-        const d = data.draft;
+      } else if (attempt.kind === "ok") {
+        const d = attempt.draft;
+        const grade = d.grade as Grade;
         props.onAdd({
           id: `${Date.now()}-${index}-${file.name}`,
           filename: file.name,
-          name: d.name ?? "",
+          name: typeof d.name === "string" ? d.name : "",
           // ファイル名から探し、なければレポート冒頭の学籍番号（AI が読み取ったもの）から
-          studentNo: findStudentNo(file.name) ?? findStudentNo(d.student_id ?? ""),
-          grade: GRADES.includes(d.grade) ? d.grade : "B",
+          studentNo:
+            findStudentNo(file.name) ??
+            findStudentNo(typeof d.student_id === "string" ? d.student_id : ""),
+          grade: GRADES.includes(grade) ? grade : "B",
           score: typeof d.score === "number" ? d.score : null,
-          summary: d.summary ?? "",
+          summary: typeof d.summary === "string" ? d.summary : "",
         });
-      } catch (e) {
-        const message = controller.signal.aborted
-          ? "時間がかかりすぎたので中止しました。もう一度「AIに読ませる」を押すと続きから読みます"
-          : e instanceof Error
-            ? e.message
-            : String(e);
-        setErrors((prev) => [...prev, `${file.name}：${message}`]);
-      } finally {
-        clearTimeout(timer);
-        finished++;
-        setProgress({ done: finished, total: targets.length });
+      } else {
+        const hint = attempt.kind === "retry" || attempt.retryable ? `。${CONTINUE_HINT}` : "";
+        setErrors((prev) => [...prev, `${file.name}：${attempt.message}${hint}`]);
       }
+      finished++;
+      setProgress({ done: finished, total: targets.length });
     };
     const worker = async () => {
       while (!stopped && next < targets.length) {
