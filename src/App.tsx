@@ -19,8 +19,10 @@ type Result = {
   summary: string;
 };
 
-// 読み込んだレポートのうち、点数の上位この割合を S にする
-const S_RATIO = 0.2;
+// S は内容で決める：AI の点数がこの点以上（「授業で紹介したいレベル」）のものだけ
+const S_MIN_SCORE = 80;
+// それでも多すぎないよう、S は読み込んだレポートのこの割合まで
+const S_MAX_RATIO = 0.1;
 
 // 1つずつ読むと遅いので、この件数ずつ同時に AI に送る（サーバー側も同時に2件まで）
 const CONCURRENCY = 2;
@@ -76,16 +78,25 @@ async function postReport(file: File, password: string): Promise<GradeAttempt> {
   }
 }
 
-// AI は1件ずつ読むため、どれも A になりがち。点数を比べて上位を S にする。
+// AI は1件ずつ読むため、どれも A になりがち。S は点数が S_MIN_SCORE 以上のものから、
+// 点数の高い順に全体の S_MAX_RATIO まで選ぶ（同点で上限を超えるときは、その点数の人は S にしない）。
 // C（最低限を満たさない）と B は AI の判断をそのまま使う
 function finalGrades(results: Result[]): Map<string, Grade> {
   const grades = new Map<string, Grade>();
-  const ranked = results
-    .filter((r) => r.score != null && r.grade !== "C")
+  const scored = results.filter((r) => r.score != null && r.grade !== "C");
+  const maxS = Math.floor(scored.length * S_MAX_RATIO);
+  const candidates = scored
+    .filter((r) => r.score! >= S_MIN_SCORE)
     .sort((a, b) => b.score! - a.score!);
-  const sCount = Math.round(ranked.length * S_RATIO);
-  // 同点はまとめて同じ評価にする
-  const cutoff = sCount > 0 ? ranked[sCount - 1].score! : Infinity;
+  let cutoff = Infinity;
+  if (candidates.length <= maxS) {
+    cutoff = S_MIN_SCORE;
+  } else if (maxS > 0) {
+    // 上限に入りきる点数のうち、次の人と同点でない一番低い点数
+    const boundary = candidates[maxS].score!;
+    const fit = candidates.slice(0, maxS).filter((r) => r.score! > boundary);
+    if (fit.length > 0) cutoff = fit[fit.length - 1].score!;
+  }
   for (const r of results) {
     if (r.score == null) grades.set(r.id, r.grade);
     else if (r.grade === "C") grades.set(r.id, "C");
@@ -657,7 +668,7 @@ function GradingTab(props: {
       <div className="card">
         <h2>PDFをAIで読み込む</h2>
         <p className="hint">
-          提出されたPDFをまとめて選ぶと、AIが読んで評価（S/A/B/C）と要約を出します。出席番号はファイル名から自動で読み取ります。Sは、読み込んだレポートのうち点数が上位{Math.round(S_RATIO * 100)}%のものです。1件あたり1円未満の利用料がかかります。
+          提出されたPDFをまとめて選ぶと、AIが読んで評価（S/A/B/C）と要約を出します。出席番号はファイル名から自動で読み取ります。Sは、内容が特に優れたもの（AIの点数が{S_MIN_SCORE}点以上）に限り、多くても全体の{Math.round(S_MAX_RATIO * 100)}%までです。1件あたり1円未満の利用料がかかります。
         </p>
         <div className="input-row file-row">
           <input
